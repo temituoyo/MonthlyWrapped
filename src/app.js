@@ -5,6 +5,10 @@ const SCOPES = "user-read-email user-top-read user-read-recently-played";
 function getAT()  { return sessionStorage.getItem("access_token")      || localStorage.getItem("access_token"); }
 function getEXP() { return sessionStorage.getItem("access_expires_at") || localStorage.getItem("access_expires_at"); }
 
+let page = 0;
+const PAGE_SIZE = 10;
+let timeRange = "short_term";
+
 // Convert bytes -> base64url string
 const b64url = (buf) =>
     btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -233,6 +237,9 @@ if (location.pathname.endsWith("/src/index.html")) {
             const logEl = document.getElementById("log");
             if (logEl) logEl.textContent = `Hello, ${me.display_name}`;
             renderAuthButtons();
+
+			// Load First Page
+            await safeLoad(loadTopTracksPage);
         } catch (e) {
             console.error(e);
         }
@@ -275,6 +282,23 @@ async function logout() {
     sessionStorage.removeItem("pkce_verifier");
     localStorage.removeItem("refresh_token");
 
+	// Reset track list and page UI
+    page = 0;
+    const out = document.getElementById("out");
+    if (out) out.innerHTML = "";
+    const label = document.getElementById("pagelabel");
+    if (label) label.textContent = "Page 1";
+    const prevBtn = document.getElementById("prev");
+    const nextBtn = document.getElementById("next");
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+
+	// Reset time range toggle to default state
+	timeRange = "short_term";
+	isTermToggled = false;
+	const toggleBtn = document.getElementById("toggle_term");
+	if (toggleBtn) toggleBtn.textContent = "Past 6 months"; // action: switch to medium
+
     // Update UI
     const logEl = document.getElementById("log");
     if (logEl) logEl.textContent = "You are logged out.";
@@ -282,4 +306,153 @@ async function logout() {
 
     // Keep you on the main page and ensure a clean URL
     history.replaceState({}, "", "/src/index.html");
+}
+
+async function spotifyGet(path, accessToken, { retry401 = true } = {}) {
+	const res = await fetch(`https://api.spotify.com/v1${path}`, {
+		headers: { Authorization: `Bearer ${accessToken}` }
+	});
+	if (res.status === 429) {
+		const retry = Number(res.headers.get("Retry-After") || "1") * 1000;
+		await new Promise(r => setTimeout(r, retry));
+		// Retry after waiting
+		return spotifyGet(path, accessToken, { retry401 });
+	}
+	if (res.status === 401 && retry401) {
+		// Likely Token Expired, Refresh Once
+		await ensureFreshAccessToken();
+		// Read latest token
+		const at = getAT();
+		if (!at) throw new Error("No access token after refresh");
+		// Retry Once
+		return spotifyGet(path, at, { retry401: false });
+	}
+	if (!res.ok) {
+		const body = await res.text();
+		throw new Error(`GET ${path} -> ${res.status}: ${body}`);
+	}
+	return res.json();
+}
+
+async function getTopTracks({ time_range = timeRange, limit = 10, offset = 0 } = {}){
+	const at = getAT();
+	if (!at) throw new Error("Not logged in");
+	const qs = new URLSearchParams({ time_range, limit: String(limit), offset: String(offset) });
+	return spotifyGet(`/me/top/tracks?${qs}`, at);
+}
+
+async function getTopArtists({ time_range = timeRange, limit = 10, offset = 0 } = {}) {
+	const at = getAT();
+	if(!at) throw new Error("Not Logged In!");
+	const qs = new URLSearchParams({ time_range, limit: String(limit), offset: String(offset) });
+	return spotifyGet(`/me/top/artists?${qs}`, at);
+}
+
+function renderList(items, type = "tracks") {
+	const out = document.getElementById("out");
+	if (!out) return;
+	if (!items?.length) {
+		out.innerHTML = "<p>(No Items)</p>";
+		return;
+	}
+
+	// continuous numbering based on current page
+    const startIndex = page * PAGE_SIZE;
+
+	const html = items.map((it, i) => {
+		if (type === "tracks") {
+			const artists = it.artists.map(a => a.name).join(", ");
+			return `<li>${it.name} - ${artists}</li>`;
+		} else {
+			return `<li>${it.name}</li>`;
+		}
+	}).join("");
+	out.innerHTML = `<ol start="${startIndex + 1}">${html}</ol>`;
+}
+
+async function loadTopTracksPage() {
+	const btnPrev = document.getElementById("prev");
+	const btnNext = document.getElementById("next");
+	const label = document.getElementById("pagelabel");
+
+	try {
+		const resp = await getTopTracks({
+			// time_range: timeRange,
+			limit: PAGE_SIZE,
+			offset: page * PAGE_SIZE,
+		});
+		renderList(resp.items, "tracks");
+		if (label) label.textContent = `Page ${page + 1}`;
+		// Disable previous on first page
+		if (btnPrev) btnPrev.disabled = page === 0;
+		if (btnNext) btnNext.disabled = (page + 1) * PAGE_SIZE >= (resp.total ?? Infinity);
+	} catch (e) {
+		console.error(e);
+		const out = document.getElementById("out");
+		if (out) out.textContent = "Failed to load top tracks.";
+	}
+}
+
+const termToggleButton = document.getElementById("toggle_term");
+let isTermToggled = false;
+
+termToggleButton?.addEventListener("click", () => {
+	isTermToggled = !isTermToggled;
+	
+	if (isTermToggled) {
+		// Approx last 6 months
+		timeRange = "medium_term";
+		// When on medium term, show button for short term
+		termToggleButton.textContent = 'Past 4 weeks';
+	} else {
+		// Approx last 4 weeks
+		timeRange = "short_term";
+		// When on short term, show button for medium term
+		termToggleButton.textContent = 'Past 6 months';
+	}
+
+	// Reset page after click
+	page = 0;
+	// Reload list
+	safeLoad(loadTopTracksPage);
+});
+
+document.getElementById("first")?.addEventListener("click", () => {
+    page = 0;
+    loadTopTracksPage();
+});
+
+document.getElementById("last")?.addEventListener("click", async () => {
+    // Compute last page based on total items
+    try {
+        const resp = await getTopTracks({ time_range: timeRange, limit: PAGE_SIZE, offset: 0 });
+        const total = resp.total ?? 0;
+        page = Math.floor((total - 1) / PAGE_SIZE);
+        loadTopTracksPage();
+    } catch (e) {
+        console.error(e);
+    }
+});
+
+
+document.getElementById("prev")?.addEventListener("click", () => {
+	page = Math.max(0, page - 1);
+	loadTopTracksPage();
+});
+
+document.getElementById("next")?.addEventListener("click", () => {
+	page = page + 1;
+	loadTopTracksPage();
+});
+
+async function safeLoad(loadFn) {
+	const out = document.getElementById("out");
+	out.textContent = "Loading...";
+	try {
+		await loadFn();
+	} catch (e) {
+		console.error(e);
+		out.innerHTML = `<p>Something went wrong.</p><button id="retry">Retry</button>`;
+    	document.getElementById("retry").onclick = () => safeLoad(loadFn);
+	}
 }
